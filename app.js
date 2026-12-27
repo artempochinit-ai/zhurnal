@@ -1,3 +1,4 @@
+
 function modelOf(raw) {
   var s = String(raw || "").toLowerCase().replace(/ё/g, "е");
   if (!s.trim()) return "Не указано";
@@ -48,7 +49,7 @@ function workOf(note) {
   return "Без описания";
 }
 function byMaster(note) { return /коля|черных/i.test(String(note || "").replace(/ё/g, "е")); }
-
+if (typeof module !== "undefined") module.exports = { modelOf: modelOf, workOf: workOf, byMaster: byMaster };
 
 (function () {
   var MS = ["Янв", "Фев", "Мар", "Апр", "Май", "Июн", "Июл", "Авг", "Сен", "Окт", "Ноя", "Дек"];
@@ -60,7 +61,6 @@ function byMaster(note) { return /коля|черных/i.test(String(note || ""
   var rows = [];        // плоский список с вычисляемыми полями
   var keys = [];        // месяцы с записями, по возрастанию
   var loaded = false;
-  var store = null;
   var tab = "log";
   var period = null;    // "all" или "YYYY-MM"
   var logMonth = null;  // "all" или "YYYY-MM"
@@ -74,9 +74,9 @@ function byMaster(note) { return /коля|черных/i.test(String(note || ""
   var STATUSES = [{ id: "work", label: "Готов к выдаче" }, { id: "issued", label: "Выдан" }];
   function normStatus(s) { return s === "issued" ? "issued" : (/^(new|diag|wait|work|ready)$/.test(s || "") ? "work" : "issued"); }
   function statusLabel(id) { return id === "work" ? "Готов к выдаче" : "Выдан"; }
-  var items = [];       // записи в том виде, как их хранит приложение
   var sb = null;        // клиент Supabase
   var loading = false;
+  var pending = {};
   var whenTouched = false;
 
   var $ = function (id) { return document.getElementById(id); };
@@ -150,8 +150,6 @@ function byMaster(note) { return /коля|черных/i.test(String(note || ""
 
   /* ---------- данные ---------- */
   function rebuild() {
-    months = {};
-    items.forEach(function (e) { var k = String(e.date).slice(0, 7); (months[k] = months[k] || []).push(e); });
     var out = [];
     Object.keys(months).forEach(function (k) {
       (months[k] || []).forEach(function (e) {
@@ -193,13 +191,14 @@ function byMaster(note) { return /коля|черных/i.test(String(note || ""
   }
   function fromDb(r) {
     return { id: r.id, device: r.device || "", client: r.client || "", note: r.note || "", date: r.date, time: r.time || "",
-      price: r.amount == null ? null : Number(r.amount), got: r.got == null ? null : Number(r.got), paid: !!r.paid, paidAt: r.paid_at || null, cost: r.part_cost == null ? null : Number(r.part_cost), seq: Number(r.seq) || 0 };
+      price: r.amount == null ? null : Number(r.amount), got: r.got == null ? null : Number(r.got), paid: !!r.paid, paidAt: r.paid_at || null,
+      cost: r.part_cost == null ? null : Number(r.part_cost), seq: Number(r.seq) };
   }
   function toDb(e) {
-    return { device: e.device, client: e.client, note: e.note, date: e.date, time: e.time || null,
+    return { id: e.id, device: e.device, client: e.client, note: e.note, date: e.date, time: e.time || null,
       amount: e.price, got: e.got, paid: !!e.paid, paid_at: e.paidAt || null, part_cost: e.cost == null ? null : e.cost, seq: e.seq };
   }
-  function commit() { rebuild(); renderAll(); }
+  function anyPending() { return Object.keys(pending).some(function (k) { return pending[k] > 0; }); }
   async function loadAll() {
     if (loading) return;
     loading = true;
@@ -212,29 +211,47 @@ function byMaster(note) { return /коля|черных/i.test(String(note || ""
         if (!res.data || res.data.length < step) break;
         from += step;
       }
-      items = all.map(fromDb);
-      loaded = true; commit();
+      if (anyPending()) return;
+      var m = {};
+      all.map(fromDb).forEach(function (e) { var k = String(e.date).slice(0, 7); (m[k] = m[k] || []).push(e); });
+      months = m; loaded = true; rebuild(); renderAll();
     } finally { loading = false; }
   }
   function reloadQuietly() { loadAll().catch(function () {}); }
-  function saveEntry(ent, isEdit) {
-    items = isEdit ? items.map(function (e) { return e.id === ent.id ? ent : e; }) : items.concat([ent]);
-    commit();
-    var q = isEdit ? sb.from(T).update(toDb(ent)).eq("id", ent.id) : sb.from(T).insert(Object.assign({ id: ent.id }, toDb(ent)));
-    return q.then(function (res) { if (res.error) { reloadQuietly(); throw res.error; } });
-  }
-  function patchPaid(id, next) {
-    var pat = next ? today : null;
-    items = items.map(function (e) { return e.id === id ? Object.assign({}, e, { paid: next, paidAt: pat }) : e; });
-    commit();
-    sb.from(T).update({ paid: next, paid_at: pat }).eq("id", id).then(function (res) {
-      if (res.error) { toast("Не удалось сохранить отметку."); reloadQuietly(); }
+  function mutate(fn) {
+    var draft = {};
+    var api = {
+      get: function (k) { return draft[k] || (draft[k] = (months[k] || []).slice()); },
+      set: function (k, a) { draft[k] = a; }
+    };
+    fn(api);
+    var ks = Object.keys(draft), prev = {}, slow = false, before = {}, after = {};
+    ks.forEach(function (k) { (months[k] || []).forEach(function (e) { before[e.id] = e; }); (draft[k] || []).forEach(function (e) { after[e.id] = e; }); });
+    var up = [], del = [];
+    Object.keys(after).forEach(function (id) { if (!before[id] || JSON.stringify(before[id]) !== JSON.stringify(after[id])) up.push(toDb(after[id])); });
+    Object.keys(before).forEach(function (id) { if (!after[id]) del.push(id); });
+    // Сразу показываем изменение на экране, не дожидаясь ответа сервера
+    ks.forEach(function (k) { prev[k] = months[k]; months[k] = draft[k]; pending[k] = (pending[k] || 0) + 1; });
+    rebuild(); renderAll();
+    var jobs = [];
+    if (up.length) jobs.push(sb.from(T).upsert(up, { onConflict: "id" }).then(function (r) { if (r.error) throw r.error; }));
+    if (del.length) jobs.push(sb.from(T).delete().in("id", del).then(function (r) { if (r.error) throw r.error; }));
+    var all = Promise.all(jobs);
+    all.then(function () {
+      ks.forEach(function (k) { pending[k]--; });
+    }, function () {
+      ks.forEach(function (k) { pending[k]--; if (!pending[k]) months[k] = prev[k]; });
+      rebuild(); renderAll(); reloadQuietly();
+      if (slow) toast("Не удалось сохранить на сервере. Проверьте интернет и повторите.");
     });
+    return Promise.race([all, new Promise(function (res) { setTimeout(function () { slow = true; res(); }, 1200); })]);
   }
-  function removeEntry(id) {
-    items = items.filter(function (e) { return e.id !== id; });
-    commit();
-    return sb.from(T).delete().eq("id", id).then(function (res) { if (res.error) { reloadQuietly(); throw res.error; } });
+  function removeId(api, id) {
+    Object.keys(months).forEach(function (k) {
+      if (months[k].some(function (e) { return e.id === id; })) {
+        api.set(k, api.get(k).filter(function (e) { return e.id !== id; }));
+      }
+    });
   }
 
   /* ---------- расчёты ---------- */
@@ -340,8 +357,9 @@ function byMaster(note) { return /коля|черных/i.test(String(note || ""
     });
   }
   var IC_X = '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>';
-  var IC_CHECK = '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
+  var IC_CHECK = '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path pathLength="1" d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
   var IC_WRENCH = '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0 5 5L21 9.6 18.4 7l1.6-1.6a4 4 0 0 0-5.3.9z"/><path d="M14 11 4.5 20.5a1.6 1.6 0 0 0 2.3 0L16 11.3"/></svg>';
+  var flashInfo = null;
   var knownIds = null, prevKnown = null, popId = null, lastBig = null, countTok = 0;
   var calm = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
   function popFor(id) { popId = id; setTimeout(function () { popId = null; }, 1500); }
@@ -359,6 +377,21 @@ function byMaster(note) { return /коля|черных/i.test(String(note || ""
     el.textContent = NF.format(Math.round(from)) + " ₽";
     requestAnimationFrame(step);
   }
+  var tweenLast = {}, tweenTok = {};
+  function tween(el, key, to, fmt) {
+    var from = tweenLast[key]; tweenLast[key] = to; var tok = (tweenTok[key] = (tweenTok[key] || 0) + 1);
+    if (calm || from == null || from === to) return;
+    var t0 = null, dur = 480;
+    function step(ts) {
+      if (tok !== tweenTok[key]) return;
+      if (t0 == null) t0 = ts;
+      var k = Math.min(1, (ts - t0) / dur), e = 1 - Math.pow(1 - k, 3);
+      el.textContent = fmt(from + (to - from) * e);
+      if (k < 1) requestAnimationFrame(step);
+    }
+    el.textContent = fmt(from);
+    requestAnimationFrame(step);
+  }
   function entryRow(r) {
     var flag = flagOf(r);
     var label = r.paid ? "Оплачено. Нажмите, чтобы отметить как не оплаченное" : "Не оплачено. Нажмите, чтобы отметить как оплаченное";
@@ -370,7 +403,10 @@ function byMaster(note) { return /коля|черных/i.test(String(note || ""
     var main, second;
     if (r.got != null) { main = "+" + plain(r.got) + " ₽"; second = (r.price != null && r.price !== r.got) ? "из " + plain(r.price) : null; }
     else { main = r.price != null ? plain(r.price) + " ₽" : "—"; second = null; }
-    return h("div", { class: "entry" + (isNew ? " enter" : ""), "data-id": r.id },
+    if (isNew && (!flashInfo || flashInfo.id !== r.id)) flashInfo = { id: r.id, t0: Date.now() };
+    var elapsed = (!calm && flashInfo && flashInfo.id === r.id) ? Date.now() - flashInfo.t0 : 99999;
+    var fl = elapsed < 1800;
+    var rowEl = h("div", { class: "entry" + ((isNew || elapsed < 450) ? " enter" : "") + (fl ? " flash" : ""), "data-id": r.id },
       dot,
       h("button", { class: "entry-main", type: "button" },
         h("div", { class: "e-left" },
@@ -382,11 +418,20 @@ function byMaster(note) { return /коля|черных/i.test(String(note || ""
         h("div", { class: "e-right" },
           h("span", { class: "e-got" + (r.got == null ? " unpaid" : "") }, main),
           second ? h("span", { class: "e-price" }, second) : null)));
+    if (fl) rowEl.style.animationDelay = "-" + elapsed + "ms";
+    return rowEl;
+  }
+  function onStatusChange(e) {
+    var sel = e.target.closest(".st-select"); if (!sel) return;
+    var row = sel.closest(".entry"); if (!row) return;
+    patchEntry(row.getAttribute("data-id"), { status: sel.value }, "Не удалось сменить статус.");
   }
   function togglePaid(id) {
     var r = findEntry(id); if (!r) return;
-    if (!r.paid) popFor(id);
-    patchPaid(id, !r.paid);
+    var next = !r.paid; if (next) popFor(id);
+    mutate(function (api) {
+      api.set(r.m, api.get(r.m).map(function (e) { if (e.id !== id) return e; var c = Object.assign({}, e); c.paid = next; c.paidAt = next ? today : null; return c; }));
+    }).catch(function () { toast("Не удалось сохранить отметку."); });
   }
   function onEntryClick(e) {
     var row = e.target.closest(".entry"); if (!row) return;
@@ -394,6 +439,7 @@ function byMaster(note) { return /коля|черных/i.test(String(note || ""
     if (e.target.closest(".dot")) togglePaid(id);
     else if (e.target.closest(".entry-main")) openEdit(id);
   }
+  var lastLogKey = null;
   function renderLog() {
     if (!loaded) { prevKnown = null; knownIds = null; }
     else {
@@ -420,15 +466,24 @@ function byMaster(note) { return /коля|черных/i.test(String(note || ""
       if (!cur || cur.date !== r.date) { cur = { date: r.date, rows: [] }; groups.push(cur); }
       cur.rows.push(r);
     });
+    var ckey = [logMonth, statusFilter].join("|"), cascade = !calm && !q && ckey !== lastLogKey;
+    lastLogKey = ckey;
+    var ci = 0;
     groups.forEach(function (g) {
       var a = agg(g.rows);
       var day = h("div", { class: "day" },
         h("h2", { class: "day-title" }, h("span", {}, dayLabel(g.date)), h("span", { class: "sum" }, "+" + plain(a.got) + " ₽")));
-      g.rows.forEach(function (r) { day.append(entryRow(r)); });
+      g.rows.forEach(function (r) {
+        var el = entryRow(r);
+        if (cascade && ci < 14) { el.classList.add("casc"); el.style.setProperty("--d", (ci * 28) + "ms"); }
+        ci++;
+        day.append(el);
+      });
       list.append(day);
     });
   }
   $("list").addEventListener("click", onEntryClick);
+  $("list").addEventListener("change", onStatusChange);
   $("q").addEventListener("input", function (e) { query = e.target.value; renderLog(); });
 
   /* ---------- форма ---------- */
@@ -448,8 +503,75 @@ function byMaster(note) { return /коля|черных/i.test(String(note || ""
   ["client", "note"].forEach(function (id) {
     $(id).addEventListener("blur", function () { $(id).value = capFirst($(id).value); });
   });
-  function openSheet() { $("sheet").hidden = false; document.body.style.overflow = "hidden"; }
-  function closeSheet() { $("sheet").hidden = true; document.body.style.overflow = ""; }
+  function normS(x) { return String(x).toLowerCase().replace(/ё/g, "е"); }
+  function inlineSuggest(inputId, ghostId, ttId, tcId, collect, anyWord) {
+    var inp = $(inputId), gh = $(ghostId), tt = $(ttId), tc = $(tcId), cur = null;
+    function hide() { cur = null; gh.hidden = true; }
+    function rankOf(name, q, qt) {
+      var k = normS(name);
+      if (k === q.trim()) return -1;
+      if (k.indexOf(q) === 0) return 0;
+      if (!anyWord) return -1;
+      var toks = qt.split(/\s+/).filter(Boolean); if (!toks.length) return -1;
+      var words = k.split(/\s+/);
+      if (toks.every(function (t) { return words.some(function (w) { return w.indexOf(t) === 0; }); })) return 1;
+      if (toks.every(function (t) { return k.indexOf(t) >= 0; })) return 2;
+      return -1;
+    }
+    function update() {
+      var raw = inp.value, q = normS(raw), qt = q.trim();
+      if (!qt || raw !== raw.trimStart() || (!anyWord && raw !== raw.trim())) { hide(); return; }
+      var list = [];
+      collect().forEach(function (m) { var rk = rankOf(m.name, q, qt); if (rk >= 0) { m.rk = rk; list.push(m); } });
+      list.sort(function (a, b) { return (a.rk - b.rk) || (b.n - a.n) || (a.last < b.last ? 1 : a.last > b.last ? -1 : 0) || (a.ord - b.ord); });
+      if (!list.length) { hide(); return; }
+      var best = list[0]; cur = best.name;
+      tt.textContent = raw;
+      gh.classList.toggle("rt", best.rk !== 0);
+      tc.replaceChildren(h("span", { class: "gh-x" }, best.rk === 0 ? cur.slice(raw.length) : cur), h("b", {}, "→"));
+      gh.hidden = false;
+    }
+    function accept() { if (!cur) return false; inp.value = cur; hide(); return true; }
+    tc.addEventListener("mousedown", function (e) { e.preventDefault(); });
+    tc.addEventListener("click", function () { accept(); inp.focus(); });
+    inp.addEventListener("input", update);
+    inp.addEventListener("keydown", function (e) { if ((e.key === "Enter" || e.key === "Tab") && cur) { e.preventDefault(); accept(); } });
+    inp.addEventListener("blur", function () { setTimeout(hide, 250); });
+  }
+  function collectFrom(field, extra) {
+    var map = {};
+    rows.forEach(function (r) {
+      var nm = String(r[field] || "").trim(); if (!nm) return;
+      var k = nm.toLowerCase(), m = map[k] || (map[k] = { name: nm, n: 0, last: "", ord: 0 });
+      m.n++; if (r.date > m.last) m.last = r.date;
+    });
+    (extra || []).forEach(function (nm, idx) {
+      var k = nm.toLowerCase(); if (!map[k]) map[k] = { name: nm, n: 0, last: "", ord: idx + 1 };
+    });
+    return Object.keys(map).map(function (k) { return map[k]; });
+  }
+  var modelList = [];
+  Array.prototype.forEach.call(document.querySelectorAll("#models option"), function (o) { modelList.push(o.value.replace(/^iPhone /, "")); });
+  document.querySelectorAll("#models option").forEach(function (o) { modelList.push(o.value); });
+  inlineSuggest("client", "ghost", "gh-t", "gh-c", function () { return collectFrom("client"); }, true);
+  inlineSuggest("device", "ghost-d", "gh-t-d", "gh-c-d", function () { return collectFrom("device", modelList); });
+  function fixIphone(v) { return v.replace(/\biphone/gi, "iPhone"); }
+  ["device", "note", "client"].forEach(function (id) {
+    $(id).addEventListener("input", function () {
+      var el = this, v = el.value, nv = fixIphone(v);
+      if (nv !== v) { var c = el.selectionStart; el.value = nv; try { el.setSelectionRange(c, c); } catch (e) {} }
+    });
+  });
+  var sheetTimer = null;
+  function openSheet() { clearTimeout(sheetTimer); var sh = $("sheet"); sh.classList.remove("closing"); sh.hidden = false; document.body.style.overflow = "hidden"; }
+  function closeSheet() {
+    var sh = $("sheet"); document.body.style.overflow = "";
+    if (sh.hidden) return;
+    clearTimeout(sheetTimer);
+    if (calm) { sh.hidden = true; return; }
+    sh.classList.add("closing");
+    sheetTimer = setTimeout(function () { sh.hidden = true; sh.classList.remove("closing"); }, 270);
+  }
   function resetForm() {
     closeSheet();
     editing = null; editingSeq = null; whenTouched = false;
@@ -516,19 +638,25 @@ function byMaster(note) { return /коля|черных/i.test(String(note || ""
     }
     clearTimeout(delTimer);
     var id = editing;
-    removeEntry(id).then(function () { toast("Запись удалена"); resetForm(); })
-      .catch(function () { toast("Не удалось удалить запись."); });
+    var doDelete = function () {
+      mutate(function (api) { removeId(api, id); }).then(function () { toast("Запись удалена"); })
+        .catch(function () { toast("Не удалось удалить запись."); });
+    };
+    var row = document.querySelector('#list .entry[data-id="' + id + '"]');
+    resetForm();
+    if (row && !calm) { row.style.maxHeight = row.offsetHeight + "px"; row.classList.add("leaving"); setTimeout(doDelete, 280); }
+    else doDelete();
   });
 
   $("f").addEventListener("submit", function (e) {
     e.preventDefault();
     if (!sb) return;
     var date = $("date").value;
-    var device = $("device").value.trim();
+    var device = fixIphone($("device").value.trim());
     if (!date || !device) return;
     var id = editing || newId();
     var ent = {
-      id: id, device: device, client: capFirst($("client").value), note: capFirst($("note").value),
+      id: id, device: device, client: fixIphone(capFirst($("client").value)), note: fixIphone(capFirst($("note").value)),
       date: date, time: $("time").value || "", price: toNum($("price").value), got: toNum($("got").value), cost: toNum($("cost").value),
       seq: editingSeq || Date.now()
     };
@@ -538,14 +666,16 @@ function byMaster(note) { return /коля|черных/i.test(String(note || ""
     ent.paidAt = (!$("paidat-field").hidden && $("paidat").value) ? $("paidat").value : (old && old.paidAt) || null;
     if (ent.got != null && ent.got > 0 && !ent.paid && (!old || old.got !== ent.got)) { ent.paid = true; ent.paidAt = today; if (ent.id) popFor(ent.id); }
     var btn = $("save"); btn.disabled = true;
-    var slow = false, job = saveEntry(ent, wasEditing);
-    job.catch(function () { if (slow) toast("Не удалось сохранить на сервере. Проверьте интернет и повторите."); });
-    Promise.race([job, new Promise(function (res) { setTimeout(function () { slow = true; res(); }, 1200); })]).then(function () {
+    mutate(function (api) {
+      if (wasEditing) removeId(api, id);
+      var k = date.slice(0, 7);
+      var arr = api.get(k).slice(); arr.push(ent); api.set(k, arr);
+    }).then(function () {
       toast(wasEditing ? "Изменения сохранены" : "Запись добавлена");
       logMonth = date.slice(0, 7);
       resetForm();
     }).catch(function (err) {
-      toast("Не удалось сохранить. Проверьте интернет и попробуйте ещё раз.");
+      toast(err && err.code === "invalid_argument" ? "Нет прав на запись в журнал." : "Не удалось сохранить. Попробуйте ещё раз.");
     }).then(function () { btn.disabled = false; });
   });
 
@@ -742,6 +872,10 @@ function byMaster(note) { return /коля|черных/i.test(String(note || ""
     var a = agg(paidList);
     var taken = rows.filter(function (r) { return r.date >= rg.from && r.date <= rg.to; }).length;
     var bigEl = h("b", {}, NF.format(Math.round(a.got)) + " ₽"); countUp(bigEl, Math.round(a.got));
+    var k1 = kpi("Оплат", NF.format(a.n), "за период"), k2 = kpi("Сумма ремонтов", rubShort(a.price), "по этим оплатам"), k3 = kpi("Принято", NF.format(taken), "новых заявок");
+    tween(k1.querySelector(".kpi-value"), "k1", a.n, function (v) { return NF.format(Math.round(v)); });
+    tween(k2.querySelector(".kpi-value"), "k2", a.price, function (v) { return rubShort(v); });
+    tween(k3.querySelector(".kpi-value"), "k3", taken, function (v) { return NF.format(Math.round(v)); });
     var box = h("div", { class: "block dayblock" });
     var seg = h("div", { class: "seg", role: "group", "aria-label": "Период" });
     [["day", "День"], ["week", "Неделя"], ["month", "Месяц"], ["year", "Год"]].forEach(function (o) {
@@ -754,11 +888,85 @@ function byMaster(note) { return /коля|черных/i.test(String(note || ""
       h("button", { type: "button", "aria-label": "Позже", disabled: (all || rg.to >= today) ? "" : false, onclick: function () { if (rg.to < today) { stepRange(1); renderStats(); } } }, h("span", { class: "chev" }, "›")));
     box.append(seg, nav,
       h("div", { class: "day-big" }, h("small", {}, "Получено"), bigEl),
-      h("div", { class: "kpis" },
-        kpi("Оплат", NF.format(a.n), "за период"),
-        kpi("Сумма ремонтов", rubShort(a.price), "по этим оплатам"),
-        kpi("Принято", NF.format(taken), "новых заявок")));
+      h("div", { class: "kpis" }, k1, k2, k3));
+    curPaid = paidList;
     return box;
+  }
+  var curPaid = [];
+  var debtState = { open: false, exp: {} }, payState = { open: false, exp: {} };
+  function dlabShort(d) { return dayNum(d) + " " + monthShort(d.slice(0, 7)).toLowerCase(); }
+  function groupByClient(list, valOf) {
+    var map = {}, order = [];
+    list.forEach(function (r) {
+      var v = valOf(r); if (!(v > 0)) return;
+      var nm = (r.client || "").trim() || "Без контрагента", key = nm.toLowerCase();
+      if (!map[key]) { map[key] = { key: key, name: nm, sum: 0, rows: [], noname: !(r.client || "").trim() }; order.push(key); }
+      map[key].sum += v; map[key].rows.push(r);
+    });
+    return order.map(function (k) { return map[k]; }).sort(function (x, y) { return (x.noname - y.noname) || (y.sum - x.sum); });
+  }
+  function foldBlock(o) {
+    var wrap = h("div", { class: "block fold " + o.tone }), st = o.state;
+    function copyAll() {
+      var txt = o.groups.map(function (g) { return g.name + " — " + plain(g.sum); }).join("\n") + "\n" + o.totalLabel + " — " + plain(o.total);
+      var ok = function () { toast("Список скопирован"); }, fail = function () { toast("Не удалось скопировать"); };
+      try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(ok, fail); else fail(); } catch (e) { fail(); }
+    }
+    var head = h("button", { type: "button", class: "fold-head", "aria-expanded": String(st.open) },
+      h("span", { class: "fold-t" }, h("b", {}, o.title), h("small", {}, o.sub)),
+      h("span", { class: "fold-r" }, h("b", {}, plain(o.total) + " ₽"), h("span", { class: "chev" }, "›")));
+    var list = h("div", { class: "fold-list" });
+    o.groups.forEach(function (g) {
+      var built = false, itemsBox = h("div", { class: "fold-items" });
+      var fx = h("div", { class: "fx" + (st.exp[g.key] ? " open" : "") }, h("div", { class: "fx-in" }, itemsBox));
+      function build() {
+        if (built) return; built = true;
+        o.itemsOf(g).forEach(function (it) { itemsBox.append(h("div", { class: "fold-it" }, h("span", {}, it.l), h("span", {}, it.r))); });
+      }
+      if (st.exp[g.key]) build();
+      var gh = h("button", { type: "button", class: "fold-gh", "aria-expanded": String(!!st.exp[g.key]), onclick: function () {
+        var on = !st.exp[g.key]; st.exp[g.key] = on; if (on) build();
+        gh.setAttribute("aria-expanded", String(on));
+        requestAnimationFrame(function () { fx.classList.toggle("open", on); });
+      } },
+        h("span", {}, h("span", { class: "fold-gn" + (g.noname ? " nn" : "") }, g.name), h("span", { class: "fold-gs" }, o.groupSub(g))),
+        h("span", { class: "fold-gv" }, plain(g.sum) + " ₽"));
+      list.append(h("div", { class: "fold-g" }, gh, fx));
+    });
+    list.append(h("div", { class: "fold-foot" }, h("span", {}, o.totalLabel + " ", h("b", {}, plain(o.total) + " ₽")), h("button", { type: "button", class: "fold-copy", onclick: copyAll }, "Скопировать")));
+    var main = h("div", { class: "fx" + (st.open ? " open" : "") }, h("div", { class: "fx-in" }, list));
+    head.addEventListener("click", function () {
+      st.open = !st.open; head.setAttribute("aria-expanded", String(st.open));
+      requestAnimationFrame(function () { main.classList.toggle("open", st.open); });
+    });
+    wrap.append(head, main);
+    return wrap;
+  }
+  function itemText(r, withDate, d) { return (withDate ? dlabShort(d) + " · " : "") + r.device + (r.note ? " · " + r.note : ""); }
+  function debtBlock() {
+    var groups = groupByClient(rows.filter(function (r) { return !r.paid; }), function (r) { return r.price; });
+    if (!groups.length) return null;
+    var total = 0, cnt = 0; groups.forEach(function (g) { total += g.sum; cnt += g.rows.length; });
+    var named = groups.filter(function (g) { return !g.noname; }).length;
+    return foldBlock({ tone: "bad", state: debtState, title: "Должны мне", sub: cnt + " рем." + (named ? " · " + named + " контраг." : ""),
+      groups: groups, total: total, totalLabel: "Всего",
+      groupSub: function (g) { var old = g.rows.reduce(function (m, r) { return !m || r.date < m ? r.date : m; }, ""); return g.rows.length + " рем. · с " + dlabShort(old); },
+      itemsOf: function (g) { return g.rows.slice().sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; }).map(function (r) { return { l: itemText(r, true, r.date), r: plain(r.price) + " ₽" }; }); } });
+  }
+  function payersBlock(list) {
+    var groups = groupByClient(list, function (r) { return r.got; });
+    if (!groups.length) return null;
+    var total = 0, cnt = 0; groups.forEach(function (g) { total += g.sum; cnt += g.rows.length; });
+    var named = groups.filter(function (g) { return !g.noname; }).length;
+    var multi = statMode !== "day";
+    return foldBlock({ tone: "ok", state: payState, title: "Оплатили", sub: cnt + " оплат" + (named ? " · " + named + " контраг." : ""),
+      groups: groups, total: total, totalLabel: "Итого",
+      groupSub: function (g) {
+        if (g.rows.length === 1) return g.rows[0].device;
+        var last = g.rows.reduce(function (m, r) { var d = payDate(r); return !m || d > m ? d : m; }, "");
+        return g.rows.length + " шт" + (multi ? " · посл. " + dlabShort(last) : "");
+      },
+      itemsOf: function (g) { return g.rows.slice().sort(function (a, b) { var x = payDate(a), y = payDate(b); return x < y ? -1 : x > y ? 1 : 0; }).map(function (r) { return { l: itemText(r, multi, payDate(r)), r: plain(r.got) + " ₽" }; }); } });
   }
   function renderStats() {
     var body = $("statsbody"); body.replaceChildren();
@@ -766,6 +974,8 @@ function byMaster(note) { return /коля|черных/i.test(String(note || ""
     if (!rows.length) { body.append(h("p", { class: "empty" }, h("strong", {}, "Пока нет данных"), "Добавьте ремонты на вкладке «Журнал», и здесь появятся итоги.")); return; }
     // статистика за день
     body.append(dayBlock());
+    var pb = payersBlock(curPaid); if (pb) body.append(pb);
+    var db = debtBlock(); if (db) body.append(db);
 
 
     var rg0 = rangeOf(statMode, statDay || today);
@@ -883,6 +1093,7 @@ function byMaster(note) { return /коля|черных/i.test(String(note || ""
       var wrap = h("div", { class: "check" });
       bad.slice(0, 12).forEach(function (r) { wrap.append(entryRow(r)); });
       wrap.addEventListener("click", onEntryClick);
+      wrap.addEventListener("change", onStatusChange);
       chk.append(wrap);
       if (bad.length > 12) chk.append(h("p", { class: "note" }, "Показаны первые 12 из " + bad.length + "."));
       body.append(chk);
@@ -933,7 +1144,7 @@ function byMaster(note) { return /коля|черных/i.test(String(note || ""
   });
   paintTheme();
   function setSettings(on) { $("settings").hidden = !on; document.body.style.overflow = on ? "hidden" : ""; }
-  $("open-settings").addEventListener("click", function () { setSettings(true); });
+  $("open-settings").addEventListener("click", function () { setSettings(true); window.dispatchEvent(new Event("resize")); });
   $("close-settings").addEventListener("click", function () { setSettings(false); });
   $("settings-bg").addEventListener("click", function () { setSettings(false); });
 
@@ -1070,7 +1281,7 @@ function byMaster(note) { return /коля|черных/i.test(String(note || ""
     }
     sb = window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY);
     sb.auth.onAuthStateChange(function (ev) {
-      if (ev === "SIGNED_OUT") { noteItems = []; items = []; loaded = false; rebuild(); showApp(false); }
+      if (ev === "SIGNED_OUT") { noteItems = []; months = {}; loaded = false; rebuild(); showApp(false); }
     });
     var s = await sb.auth.getSession();
     if (s.data && s.data.session) startSession(); else showApp(false);
