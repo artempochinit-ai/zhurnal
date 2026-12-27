@@ -1,6 +1,6 @@
 // Сервис-воркер: приложение открывается быстро и показывает оболочку без сети.
 // Данные из Supabase он не кэширует: записи всегда берутся с сервера.
-const CACHE = "repairs-shell-v46";
+const CACHE = "repairs-shell-v47";
 const SHELL = ["./", "index.html", "app.js", "manifest.webmanifest", "icon-180.png", "icon-192.png", "icon-512.png"];
 
 self.addEventListener("install", (e) => {

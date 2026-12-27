@@ -367,6 +367,10 @@
   .auth { min-height: 80vh; display: grid; align-content: center; max-width: 420px; margin: 0 auto; gap: 18px; }
   .auth-logo { width: 72px; height: 72px; border-radius: 22px; background: var(--tile-wait); color: var(--orange); display: grid; place-items: center; }
   .auth-logo svg.i { width: 38px; height: 38px; }
+  .auth-brand { text-align: center; }
+  .auth-brand h1 { font-family: Helvetica, "Helvetica Neue", Arial, sans-serif; color: #ffd60a; font-size: 36px; }
+  :root[data-theme="light"] .auth-brand h1 { color: #d49a00; }
+  .auth-handle { margin: 6px 0 0; font-family: Helvetica, "Helvetica Neue", Arial, sans-serif; font-size: 18px; color: var(--muted); }
   .auth h1 { margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -.01em; }
   .auth p.lead { margin: 4px 0 0; color: var(--muted); }
   #authform { grid-template-columns: minmax(0,1fr); background: var(--surface); border-radius: var(--r); padding: 18px; gap: 14px; }
@@ -375,8 +379,7 @@
 </head>
 <body>
 <section class="auth" id="auth" hidden>
-  <div class="auth-logo"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="2.5" width="11" height="19" rx="2.6"/><path d="M10.5 18.5h3"/></svg></div>
-  <div><h1>Журнал ремонтов</h1><p class="lead" id="auth-lead">Войдите, чтобы открыть свои записи</p></div>
+  <div class="auth-brand"><h1>Артем Починит</h1><p class="auth-handle">@artempochinit</p><p class="lead" id="auth-lead">Войдите, чтобы открыть свои записи</p></div>
   <form id="authform">
     <div class="field full"><label for="email">Почта</label><input id="email" type="email" autocomplete="username" required></div>
     <div class="field full"><label for="password">Пароль</label><input id="password" type="password" autocomplete="current-password" required minlength="6"></div>
