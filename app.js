@@ -1124,6 +1124,33 @@ if (typeof module !== "undefined") module.exports = { modelOf: modelOf, workOf: 
     setTimeout(function () { URL.revokeObjectURL(a.href); }, 4000);
   }
   $("export").addEventListener("click", exportCsv);
+  /* ---------- загрузка из файла копии ---------- */
+  $("import").addEventListener("click", function () { $("import-file").click(); });
+  $("import-file").addEventListener("change", function () {
+    var f = this.files && this.files[0]; this.value = "";
+    if (!f || !sb) return;
+    f.text().then(async function (txt) {
+      var d = JSON.parse(txt), list = d.entries || [];
+      if (!list.length) { toast("В файле нет записей."); return; }
+      if (!window.confirm("Заменить записи в журнале записями из файла (" + list.length + " шт.)? Текущие записи будут стёрты.")) return;
+      toast("Загружаю…");
+      var rowsDb = list.map(function (e) { var c = Object.assign({}, e); c.id = newId(); return toDb(c); });
+      var del = await sb.from(T).delete().neq("id", "00000000-0000-0000-0000-000000000000");
+      if (del.error) throw del.error;
+      for (var i = 0; i < rowsDb.length; i += 400) {
+        var r = await sb.from(T).insert(rowsDb.slice(i, i + 400));
+        if (r.error) throw r.error;
+      }
+      var nl = d.notes || [];
+      if (nl.length) {
+        await sb.from(NT).delete().neq("id", "00000000-0000-0000-0000-000000000000");
+        await sb.from(NT).insert(nl.map(function (n) { return { id: newId(), text: n.text, done: !!n.done }; }));
+        loadNotes();
+      }
+      await loadAll();
+      toast("Загружено записей: " + list.length);
+    }).catch(function () { toast("Не удалось загрузить файл. Нужна копия .json."); loadAll().catch(function () {}); });
+  });
   $("logout").addEventListener("click", function () { if (sb) sb.auth.signOut(); });
 
   var rz; window.addEventListener("resize", function () { clearTimeout(rz); rz = setTimeout(function () { if (tab === "stats" && loaded) renderStats(); }, 150); });
